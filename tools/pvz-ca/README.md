@@ -1,5 +1,8 @@
 # PvZ: Battle for Neighborville CA patch
 
+> **Distribution.** [Switch Patcher](https://github.com/openpak/switch-patcher) owns the console files.
+> This service does not ship IPS files or require them at runtime.
+
 ## The PvZ exception to "no game patches"
 
 OpenPak does not patch games: it changes where the console connects and puts its CA in the
