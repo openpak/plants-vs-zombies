@@ -69,6 +69,8 @@ func loadConfig() config {
 }
 
 func main() {
+	listeners := newHTTPGroup()
+	defer listeners.stop()
 	cfg := loadConfig()
 	st, err := openStore(context.Background(), os.Getenv("PVZ_DATABASE_URL"), cfg.dataDir)
 	if err != nil {
@@ -100,16 +102,21 @@ func main() {
 			log.Fatalf("listen %s: %v", a, err)
 		}
 		log.Printf("tls listener %s", a)
-		go srv.serveTLS(ln, tcfg, httpHandler)
+		httpLn := newChanListener(ln.Addr())
+		tlsHTTP := &http.Server{Handler: httpHandler, ReadHeaderTimeout: 15 * time.Second}
+		listeners.start(tlsHTTP, func() error { return tlsHTTP.Serve(httpLn) })
+		context.AfterFunc(listeners.ctx, func() { _ = ln.Close() })
+		go srv.acceptTLS(ln, tcfg, httpLn)
 	}
-	go func() {
+	{
 		mux := http.NewServeMux()
 		mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok\n")) })
 		mux.HandleFunc("/internal/accounts/", eraseHandler("plants-vs-zombies", srv.erase))
-		log.Fatal(http.ListenAndServe(cfg.healthAddr, logRequests(mux)))
-	}()
+		listeners.listen(&http.Server{Addr: cfg.healthAddr, Handler: logRequests(mux)})
+	}
 	log.Printf("http listener %s", cfg.httpAddr)
-	log.Fatal((&http.Server{Addr: cfg.httpAddr, Handler: httpHandler, ReadHeaderTimeout: 10 * time.Second}).ListenAndServe())
+	listeners.listen(&http.Server{Addr: cfg.httpAddr, Handler: httpHandler, ReadHeaderTimeout: 10 * time.Second})
+	listeners.wait()
 }
 
 type server struct {
@@ -125,9 +132,15 @@ type server struct {
 func (s *server) serveTLS(ln net.Listener, tcfg *tls.Config, h http.Handler) {
 	httpLn := newChanListener(ln.Addr())
 	go (&http.Server{Handler: h, ReadHeaderTimeout: 15 * time.Second}).Serve(httpLn)
+	s.acceptTLS(ln, tcfg, httpLn)
+}
+func (s *server) acceptTLS(ln net.Listener, tcfg *tls.Config, httpLn *chanListener) {
 	for {
 		c, err := ln.Accept()
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
 			log.Printf("accept: %v", err)
 			time.Sleep(100 * time.Millisecond)
 			continue
@@ -152,7 +165,11 @@ func (s *server) serveTLS(ln net.Listener, tcfg *tls.Config, h http.Handler) {
 				log.Printf("%s -> %s: tls %s first=%q", c.RemoteAddr(), origDst(c), tc.ConnectionState().ServerName, head)
 			}
 			if isHTTP(head) {
-				httpLn.ch <- pc
+				select {
+				case httpLn.ch <- pc:
+				case <-httpLn.done:
+					pc.Close()
+				}
 				return
 			}
 			s.serveBlaze(pc)
